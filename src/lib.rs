@@ -30,6 +30,7 @@ struct State {
     counters: metrics::HopperCounters,
     loaded: bool,
     dirty: bool,
+    pending_close: bool,
     binding_menu: bool,
     new_menu_key: Option<String>,
     dragging: Option<usize>, // 0 = target TPS, 1 = chunk grid radius
@@ -44,6 +45,7 @@ impl Default for State {
             counters: metrics::HopperCounters::default(),
             loaded: false,
             dirty: false,
+            pending_close: false,
             binding_menu: false,
             new_menu_key: None,
             dragging: None,
@@ -228,8 +230,13 @@ impl Hooks for Mod {
             s.dirty = false;
         }
         let rebind = s.new_menu_key.take();
+        let close_now = s.pending_close;
+        s.pending_close = false;
         drop(s);
 
+        if close_now {
+            host.mod_screen_close(ID);
+        }
         if let Some(key) = rebind {
             host.set_keybind(ID, "carpet_menu", &key, 0);
         }
@@ -383,9 +390,10 @@ impl Hooks for Mod {
             }
         }
         if close_now {
-            self.state().dragging = None;
-            self.state().binding_menu = false;
-            host.mod_screen_close(ID);
+            let mut s = self.state();
+            s.dragging = None;
+            s.binding_menu = false;
+            s.pending_close = true;
         }
         Flow::Continue
     }
@@ -426,7 +434,7 @@ impl Hooks for Mod {
             }
         }
         if close_now {
-            host.mod_screen_close(ID);
+            self.state().pending_close = true;
         }
         Flow::Continue
     }
