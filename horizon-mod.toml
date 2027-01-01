@@ -1,0 +1,16 @@
+id = "fabric_carpet"
+name = "Fabric Carpet"
+version = "0.1.0"
+description = "Technical Minecraft rule panel, live MSPT/TPS meter, hopper counter ledger, and chunk-grid debug overlay for Horizon — inspired by gnembon's Fabric Carpet (MIT)."
+authors = ["thenule11-cmd", "gnembon (original mod)"]
+license = "MIT"
+homepage = "https://github.com/gnembon/fabric-carpet"
+issues = "https://github.com/gnembon/fabric-carpet/issues"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.4.1"
+horizon = "b7fad5b4222906033b3a3621924169e9256b1eee"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
