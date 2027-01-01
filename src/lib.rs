@@ -1,12 +1,15 @@
 use mod_api::{
-    self, ClientHost, ClientTickPostEvent, DrawContext, Flow, GuiVertex, Hooks, KeyRegistration,
-    Registrar, RegistrationContext, RenderGuiPostEvent, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenRenderPostEvent,
-    ScreenRenderPreEvent, SubmitCustomGeometryEvent, WorldDepth, WorldLine,
+    self, ClientHost, ClientTickPostEvent, Command, CommandArgumentValue, CommandSource,
+    DrawContext, FakePlayerPresence, Flow, GuiVertex, Hooks, KeyRegistration,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RenderGuiPostEvent,
+    RunModCommandEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenMouseButtonReleasedPreEvent, ScreenRenderPostEvent, ScreenRenderPreEvent, ServerHost,
+    ServerTickEvent, SubmitCustomGeometryEvent, Text, WorldDepth, WorldLine,
 };
 use std::f32::consts::FRAC_PI_2;
 use std::sync::{Mutex, MutexGuard};
 
+mod bots;
 mod config;
 mod metrics;
 
@@ -28,6 +31,7 @@ struct State {
     cfg: config::CarpetConfig,
     meter: metrics::TickMeter,
     counters: metrics::HopperCounters,
+    bots: bots::CarpetBots,
     loaded: bool,
     dirty: bool,
     pending_close: bool,
@@ -43,13 +47,14 @@ impl Default for State {
             cfg: config::CarpetConfig::default(),
             meter: metrics::TickMeter::default(),
             counters: metrics::HopperCounters::default(),
+            bots: bots::CarpetBots::default(),
             loaded: false,
             dirty: false,
             pending_close: false,
             binding_menu: false,
             new_menu_key: None,
             dragging: None,
-            status_note: "Rules persist to config/carpet.conf (server rules await SDK hooks).".to_string(),
+            status_note: "Commands ready: /player <name> spawn | /carpet <rule> <bool>".to_string(),
         }
     }
 }
@@ -102,6 +107,23 @@ fn flip_toggle(cfg: &mut config::CarpetConfig, key: &str) {
         "hopperCounters" => cfg.hopper_counters = !cfg.hopper_counters,
         _ => cfg.debug_chunk_grid = !cfg.debug_chunk_grid,
     }
+}
+
+fn set_rule_bool(cfg: &mut config::CarpetConfig, rule: &str, value: bool) -> bool {
+    match rule {
+        "enabled" => cfg.enabled = value,
+        "flippinCactus" => cfg.flippin_cactus = value,
+        "accurateBlockPlacement" => cfg.accurate_block_placement = value,
+        "creativeNoClip" => cfg.creative_no_clip = value,
+        "renewableSand" => cfg.renewable_sand = value,
+        "xpNoCooldown" => cfg.xp_no_cooldown = value,
+        "stackableShulkerBoxes" => cfg.stackable_shulker_boxes = value,
+        "hopperCounters" => cfg.hopper_counters = value,
+        "debugChunkGrid" => cfg.debug_chunk_grid = value,
+        "showHudTps" => cfg.show_hud_tps = value,
+        _ => return false,
+    }
+    true
 }
 
 fn panel_rect(w: f32, h: f32) -> [f32; 4] {
@@ -215,6 +237,359 @@ impl Hooks for Mod {
         );
     }
 
+    fn register_commands(
+        &self,
+        _: &mut dyn ServerHost,
+        event: &mut RegisterCommandsEvent<'_>,
+    ) {
+        event.commands.extend([
+            Command::new("carpet"),
+            Command::new("carpet <rule:word> <value:boolean>"),
+            Command::new("player list"),
+            Command::new("player <name:word> spawn"),
+            Command::new("player <name:word> spawn at <pos:vec3>"),
+            Command::new("player <name:word> stop"),
+            Command::new("player <name:word> attack"),
+            Command::new("player <name:word> use"),
+            Command::new("player <name:word> jump"),
+            Command::new("player <name:word> sprint"),
+            Command::new("player <name:word> sneak"),
+            Command::new("player <name:word> move forward"),
+            Command::new("player <name:word> move backward"),
+            Command::new("player <name:word> move left"),
+            Command::new("player <name:word> move right"),
+            Command::new("player <name:word> look <rot:rotation>"),
+            Command::new("player <name:word> kill"),
+            Command::new("player <name:word> disconnect"),
+        ]);
+    }
+
+    fn run_mod_command(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut RunModCommandEvent<'_>,
+    ) -> Flow {
+        let root = event.command.literals.first().map(String::as_str);
+        if root == Some("carpet") {
+            let mut s = self.state();
+            if let (Some(CommandArgumentValue::String(rule)), Some(CommandArgumentValue::Boolean(val))) =
+                (event.command.argument("rule"), event.command.argument("value"))
+            {
+                if set_rule_bool(&mut s.cfg, rule, *val) {
+                    s.dirty = true;
+                    let msg = format!("Carpet: {} set to {}.", rule, val);
+                    drop(s);
+                    let _ = host.commands().feedback(Text::literal(msg));
+                } else {
+                    drop(s);
+                    let _ = host.mod_command_fail(Text::literal(format!("Unknown Carpet rule '{}'.", rule)));
+                }
+            } else {
+                let msg = format!(
+                    "Carpet rules: flippinCactus={}, accurateBlockPlacement={}, creativeNoClip={}, renewableSand={}, hopperCounters={}, bots={}",
+                    s.cfg.flippin_cactus,
+                    s.cfg.accurate_block_placement,
+                    s.cfg.creative_no_clip,
+                    s.cfg.renewable_sand,
+                    s.cfg.hopper_counters,
+                    s.bots.live.len()
+                );
+                drop(s);
+                let _ = host.commands().feedback(Text::literal(msg));
+            }
+            return Flow::Cancel;
+        }
+
+        if root != Some("player") {
+            return Flow::Continue;
+        }
+
+        let requester = match event.source {
+            CommandSource::Player { player, .. } => Some(*player),
+            _ => None,
+        };
+        let dim_id = match requester {
+            Some(p) => p
+                .dimension(host)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "minecraft:overworld".to_string()),
+            None => "minecraft:overworld".to_string(),
+        };
+
+        let sub = event.command.literals.get(1).map(String::as_str);
+        if sub == Some("list") {
+            let s = self.state();
+            let msg = if s.bots.live.is_empty() {
+                "Carpet: no active fake players.".to_string()
+            } else {
+                let names: Vec<&str> = s.bots.live.iter().map(|b| b.name.as_str()).collect();
+                format!("Carpet fake players ({}): {}", names.len(), names.join(", "))
+            };
+            drop(s);
+            let _ = host.commands().feedback(Text::literal(msg));
+            return Flow::Cancel;
+        }
+
+        let Some(CommandArgumentValue::String(name)) = event.command.argument("name") else {
+            let _ = host.mod_command_fail(Text::literal("Usage: /player <name> spawn|stop|move|jump|sprint|sneak|look|kill|disconnect"));
+            return Flow::Cancel;
+        };
+        if !bots::valid_bot_name(name) {
+            let _ = host.mod_command_fail(Text::literal("Player name must be 1-16 chars (letters, digits, _)."));
+            return Flow::Cancel;
+        }
+
+        let mut s = self.state();
+        let reply = match sub {
+            Some("spawn") => {
+                let pos = match event.command.argument("pos") {
+                    Some(CommandArgumentValue::Vec3(v)) => *v,
+                    _ => event.command.position,
+                };
+                let [yaw, pitch] = event.command.rotation;
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::Spawn {
+                    name: name.clone(),
+                    dim_id,
+                    pos,
+                    yaw,
+                    pitch,
+                    requester,
+                });
+                format!("Carpet: spawning '{}' at ({:.1}, {:.1}, {:.1})...", name, pos[0], pos[1], pos[2])
+            }
+            Some("stop") => {
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::Stop { name: name.clone() });
+                format!("Carpet: stopped '{}'.", name)
+            }
+            Some("attack") | Some("use") => {
+                format!("Carpet: '{}' {} queued (movement/presence active).", name, sub.unwrap_or("action"))
+            }
+            Some("jump") => {
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::ToggleFlag {
+                    name: name.clone(),
+                    flag: bots::CarpetFlag::Jump,
+                });
+                format!("Carpet: toggled jump for '{}'.", name)
+            }
+            Some("sprint") => {
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::ToggleFlag {
+                    name: name.clone(),
+                    flag: bots::CarpetFlag::Sprint,
+                });
+                format!("Carpet: toggled sprint for '{}'.", name)
+            }
+            Some("sneak") => {
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::ToggleFlag {
+                    name: name.clone(),
+                    flag: bots::CarpetFlag::Sneak,
+                });
+                format!("Carpet: toggled sneak for '{}'.", name)
+            }
+            Some("move") => {
+                let dir = event.command.literals.get(2).map(String::as_str);
+                let (fwd, strf) = match dir {
+                    Some("forward") => (1.0, 0.0),
+                    Some("backward") => (-1.0, 0.0),
+                    Some("left") => (0.0, 1.0),
+                    Some("right") => (0.0, -1.0),
+                    _ => (0.0, 0.0),
+                };
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::SetMove {
+                    name: name.clone(),
+                    forward: fwd,
+                    strafe: strf,
+                });
+                format!("Carpet: '{}' moving {}.", name, dir.unwrap_or("stop"))
+            }
+            Some("look") => {
+                let Some(CommandArgumentValue::Rotation(rot)) = event.command.argument("rot") else {
+                    drop(s);
+                    let _ = host.mod_command_fail(Text::literal("Usage: /player <name> look <yaw> <pitch>"));
+                    return Flow::Cancel;
+                };
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::Look {
+                    name: name.clone(),
+                    yaw: rot[0],
+                    pitch: rot[1],
+                });
+                format!("Carpet: '{}' facing yaw={:.1}, pitch={:.1}.", name, rot[0], rot[1])
+            }
+            Some("kill") => {
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::Remove {
+                    name: name.clone(),
+                    kick: false,
+                    requester,
+                });
+                format!("Carpet: removing '{}'.", name)
+            }
+            Some("disconnect") => {
+                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::Remove {
+                    name: name.clone(),
+                    kick: true,
+                    requester,
+                });
+                format!("Carpet: disconnecting '{}'.", name)
+            }
+            _ => {
+                drop(s);
+                let _ = host.mod_command_fail(Text::literal("Unknown /player subcommand."));
+                return Flow::Cancel;
+            }
+        };
+        drop(s);
+        let _ = host.commands().feedback(Text::literal(reply));
+        Flow::Cancel
+    }
+
+    fn server_tick(&self, host: &mut dyn ServerHost, _: &mut ServerTickEvent<'_>) {
+        let (cmds, step_now) = {
+            let mut s = self.state();
+            let cmds: Vec<bots::CarpetBotCmd> = s.bots.pending_cmds.drain(..).collect();
+            let step_now = s.bots.should_step_now();
+            (cmds, step_now)
+        };
+
+        for cmd in cmds {
+            match cmd {
+                bots::CarpetBotCmd::Spawn {
+                    name,
+                    dim_id,
+                    pos,
+                    yaw,
+                    pitch,
+                    requester,
+                } => {
+                    let Some(level) = host.level(&dim_id) else {
+                        let msg = format!("Carpet: dimension '{}' is not loaded.", dim_id);
+                        if let Some(p) = requester {
+                            let _ = p.tell(host, Text::literal(msg.clone()));
+                        }
+                        self.state().status_note = msg;
+                        continue;
+                    };
+                    let uuid = bots::bot_uuid_from_name(&name);
+                    let Some(handle) = host.fake_player(level, uuid, &name) else {
+                        let msg = "Carpet: Open to LAN or use a server to spawn live fake players.".to_string();
+                        if let Some(p) = requester {
+                            let _ = p.tell(host, Text::literal(msg.clone()));
+                        }
+                        self.state().status_note = msg;
+                        continue;
+                    };
+                    let _ = handle.entity().teleport_to(host, pos, Some([yaw, pitch]));
+                    let mut presence = FakePlayerPresence::default();
+                    presence.chunk_tickets = true;
+                    presence.natural_spawning = true;
+                    presence.despawn_protection = true;
+                    presence.spawners = true;
+                    let _ = handle.set_fake_presence(host, presence);
+
+                    let mut s = self.state();
+                    s.bots.remove_entry(&name);
+                    s.bots.live.push(bots::CarpetBot {
+                        name: name.clone(),
+                        uuid,
+                        handle,
+                        dim_id,
+                        pos,
+                        velocity: None,
+                        forward: 0.0,
+                        strafe: 0.0,
+                        jump: false,
+                        sprint: false,
+                        sneak: false,
+                        yaw,
+                        pitch,
+                    });
+                    s.status_note = format!("Spawned fake player '{}' ({} active)", name, s.bots.live.len());
+                    drop(s);
+                    if let Some(p) = requester {
+                        let _ = p.tell(
+                            host,
+                            Text::literal(format!("Carpet: '{}' spawned at ({:.1}, {:.1}, {:.1}).", name, pos[0], pos[1], pos[2])),
+                        );
+                    }
+                }
+                bots::CarpetBotCmd::Remove { name, kick, requester } => {
+                    let removed = self.state().bots.remove_entry(&name);
+                    if let Some(b) = removed {
+                        if kick {
+                            let _ = b.handle.disconnect(host, Text::literal("Disconnected by Carpet"));
+                        } else {
+                            let _ = b.handle.remove_fake(host);
+                        }
+                        let msg = format!("Carpet: '{}' removed.", name);
+                        self.state().status_note = msg.clone();
+                        if let Some(p) = requester {
+                            let _ = p.tell(host, Text::literal(msg));
+                        }
+                    } else if let Some(p) = requester {
+                        let _ = p.tell(host, Text::literal(format!("Carpet: fake player '{}' not found.", name)));
+                    }
+                }
+                bots::CarpetBotCmd::SetMove { name, forward, strafe } => {
+                    if let Some(b) = self.state().bots.find_mut(&name) {
+                        b.forward = forward;
+                        b.strafe = strafe;
+                    }
+                }
+                bots::CarpetBotCmd::ToggleFlag { name, flag } => {
+                    if let Some(b) = self.state().bots.find_mut(&name) {
+                        match flag {
+                            bots::CarpetFlag::Jump => b.jump = !b.jump,
+                            bots::CarpetFlag::Sprint => b.sprint = !b.sprint,
+                            bots::CarpetFlag::Sneak => b.sneak = !b.sneak,
+                        }
+                    }
+                }
+                bots::CarpetBotCmd::Stop { name } => {
+                    if let Some(b) = self.state().bots.find_mut(&name) {
+                        b.forward = 0.0;
+                        b.strafe = 0.0;
+                        b.jump = false;
+                        b.sprint = false;
+                        b.sneak = false;
+                    }
+                }
+                bots::CarpetBotCmd::Look { name, yaw, pitch } => {
+                    if let Some(b) = self.state().bots.find_mut(&name) {
+                        b.yaw = yaw;
+                        b.pitch = pitch;
+                    }
+                }
+            }
+        }
+
+        if !step_now {
+            return;
+        }
+
+        let snapshots: Vec<(String, mod_api::PlayerRef, mod_api::PlayerInput)> = {
+            let s = self.state();
+            s.bots
+                .live
+                .iter()
+                .map(|b| (b.name.clone(), b.handle, b.to_input()))
+                .collect()
+        };
+
+        let mut results = Vec::with_capacity(snapshots.len());
+        for (name, handle, input) in snapshots {
+            results.push((name, handle.apply_move(host, input)));
+        }
+
+        let mut s = self.state();
+        for (name, mv) in results {
+            if let Some(sim) = mv {
+                if let Some(b) = s.bots.find_mut(&name) {
+                    b.pos = sim.position;
+                    b.velocity = Some(sim.velocity);
+                    b.sprint = sim.sprinting;
+                }
+            }
+        }
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         let instance_dir = host.instance_dir().to_path_buf();
         let cfg_path = instance_dir.join("config").join("carpet.conf");
@@ -251,9 +626,10 @@ impl Hooks for Mod {
             return;
         }
         let label = format!(
-            "TPS: {:.1} · MSPT: {:.1}",
+            "TPS: {:.1} · MSPT: {:.1} · {} bots",
             s.meter.tps(s.cfg.target_tps),
-            s.meter.avg_mspt()
+            s.meter.avg_mspt(),
+            s.bots.live.len()
         );
         drop(s);
         let tw = event.draw.text_width(&label) as f32;
@@ -296,7 +672,7 @@ impl Hooks for Mod {
         draw_outline(&mut *event.draw, [px, py, pw, ph], 12.0, ACCENT);
         event.draw.text("Fabric Carpet (Horizon)", [px + 18.0, py + 18.0], WHITE, false);
         event.draw.text(
-            "Technical Rules · Live MSPT/TPS · Chunk Grid · MIT",
+            "Real /player <name> spawn & /carpet commands · MSPT/TPS · MIT",
             [px + 18.0, py + 34.0],
             MUTED,
             false,

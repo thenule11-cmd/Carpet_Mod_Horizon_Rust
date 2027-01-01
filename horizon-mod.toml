@@ -7,7 +7,7 @@ license = "MIT"
 homepage = "https://github.com/gnembon/fabric-carpet"
 issues = "https://github.com/gnembon/fabric-carpet/issues"
 api = "0.2"
-side = "client"
+side = "both"
 capabilities = ["registries"]
 
 [native]
