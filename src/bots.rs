@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use mod_api::{PlayerInput, PlayerRef};
+use mod_api::{EntityRef, PlayerInput, PlayerRef};
 
 pub fn valid_bot_name(name: &str) -> bool {
     !name.is_empty()
@@ -67,7 +67,9 @@ pub enum CarpetBotCmd {
 pub struct CarpetBot {
     pub name: String,
     pub uuid: u128,
-    pub handle: PlayerRef,
+    pub handle: Option<PlayerRef>,
+    pub body: Option<EntityRef>,
+    pub needs_presence: bool,
     pub dim_id: String,
     pub pos: [f64; 3],
     pub velocity: Option<[f64; 3]>,

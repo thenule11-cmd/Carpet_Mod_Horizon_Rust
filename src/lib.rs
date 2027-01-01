@@ -1,10 +1,10 @@
 use mod_api::{
     self, ClientHost, ClientTickPostEvent, Command, CommandArgumentValue, CommandSource,
-    DrawContext, FakePlayerPresence, Flow, GuiVertex, Hooks, KeyRegistration,
+    DrawContext, EntityRef, FakePlayerPresence, Flow, GuiVertex, Hooks, KeyRegistration,
     RegisterCommandsEvent, Registrar, RegistrationContext, RenderGuiPostEvent,
     RunModCommandEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenMouseButtonReleasedPreEvent, ScreenRenderPostEvent, ScreenRenderPreEvent, ServerHost,
-    ServerTickEvent, SubmitCustomGeometryEvent, Text, WorldDepth, WorldLine,
+    ServerTickEvent, SpawnReason, SubmitCustomGeometryEvent, Text, WorldDepth, WorldLine,
 };
 use std::f32::consts::FRAC_PI_2;
 use std::sync::{Mutex, MutexGuard};
@@ -347,15 +347,77 @@ impl Hooks for Mod {
                     _ => event.command.position,
                 };
                 let [yaw, pitch] = event.command.rotation;
-                s.bots.pending_cmds.push_back(bots::CarpetBotCmd::Spawn {
+                let old = s.bots.remove_entry(&name);
+                drop(s);
+                if let Some(prev) = old {
+                    if let Some(h) = prev.handle {
+                        let _ = h.remove_fake(host);
+                    }
+                    if let Some(body) = prev.body {
+                        let _ = body.discard(host);
+                    }
+                }
+                let Some(level) = host.level(&dim_id) else {
+                    let _ = host.mod_command_fail(Text::literal(format!(
+                        "Carpet: dimension '{}' is not loaded.",
+                        dim_id
+                    )));
+                    return Flow::Cancel;
+                };
+                let uuid = bots::bot_uuid_from_name(&name);
+                let handle = host.fake_player(level, uuid, &name);
+                if let Some(h) = handle {
+                    let _ = h.entity().teleport_to(host, pos, Some([yaw, pitch]));
+                }
+                // Horizon fake players are intentionally bodyless server handles ("has no body in the level"),
+                // so spawn a synced visible companion entity so the bot appears immediately in-world.
+                let body = spawn_visible_body(host, level, &name, pos, yaw, pitch);
+
+                if handle.is_none() && body.is_none() {
+                    let msg = "Carpet: spawn failed. Make sure the chunk is loaded and Open to LAN (or use a server).";
+                    self.state().status_note = msg.to_string();
+                    let _ = host.mod_command_fail(Text::literal(msg));
+                    return Flow::Cancel;
+                }
+
+                let mut s = self.state();
+                s.bots.live.push(bots::CarpetBot {
                     name: name.clone(),
+                    uuid,
+                    handle,
+                    body,
+                    needs_presence: handle.is_some(),
                     dim_id,
                     pos,
+                    velocity: None,
+                    forward: 0.0,
+                    strafe: 0.0,
+                    jump: false,
+                    sprint: false,
+                    sneak: false,
                     yaw,
                     pitch,
-                    requester,
                 });
-                format!("Carpet: spawning '{}' at ({:.1}, {:.1}, {:.1})...", name, pos[0], pos[1], pos[2])
+                let active = s.bots.live.len();
+                let feedback = match (handle.is_some(), body.is_some()) {
+                    (true, true) => format!(
+                        "Carpet: spawned '{}' at ({:.1}, {:.1}, {:.1}) [live fake_player + visible body, {} active].",
+                        name, pos[0], pos[1], pos[2], active
+                    ),
+                    (true, false) => format!(
+                        "Carpet: spawned headless '{}' at ({:.1}, {:.1}, {:.1}) [fake_player active; chunk blocked body entity].",
+                        name, pos[0], pos[1], pos[2]
+                    ),
+                    (false, true) => format!(
+                        "Carpet: placed visible body '{}' at ({:.1}, {:.1}, {:.1}). Open to LAN or use a server for full fake_player physics & chunk loading.",
+                        name, pos[0], pos[1], pos[2]
+                    ),
+                    (false, false) => unreachable!(),
+                };
+                s.status_note = feedback.clone();
+                drop(s);
+                let _ = host.commands().feedback(Text::literal(feedback));
+                return Flow::Cancel;
             }
             Some("stop") => {
                 s.bots.pending_cmds.push_back(bots::CarpetBotCmd::Stop { name: name.clone() });
@@ -468,28 +530,28 @@ impl Hooks for Mod {
                         continue;
                     };
                     let uuid = bots::bot_uuid_from_name(&name);
-                    let Some(handle) = host.fake_player(level, uuid, &name) else {
+                    let handle = host.fake_player(level, uuid, &name);
+                    if let Some(h) = handle {
+                        let _ = h.entity().teleport_to(host, pos, Some([yaw, pitch]));
+                    }
+                    let body = spawn_visible_body(host, level, &name, pos, yaw, pitch);
+                    if handle.is_none() && body.is_none() {
                         let msg = "Carpet: Open to LAN or use a server to spawn live fake players.".to_string();
                         if let Some(p) = requester {
                             let _ = p.tell(host, Text::literal(msg.clone()));
                         }
                         self.state().status_note = msg;
                         continue;
-                    };
-                    let _ = handle.entity().teleport_to(host, pos, Some([yaw, pitch]));
-                    let mut presence = FakePlayerPresence::default();
-                    presence.chunk_tickets = true;
-                    presence.natural_spawning = true;
-                    presence.despawn_protection = true;
-                    presence.spawners = true;
-                    let _ = handle.set_fake_presence(host, presence);
+                    }
 
                     let mut s = self.state();
-                    s.bots.remove_entry(&name);
+                    let old = s.bots.remove_entry(&name);
                     s.bots.live.push(bots::CarpetBot {
                         name: name.clone(),
                         uuid,
                         handle,
+                        body,
+                        needs_presence: handle.is_some(),
                         dim_id,
                         pos,
                         velocity: None,
@@ -501,8 +563,16 @@ impl Hooks for Mod {
                         yaw,
                         pitch,
                     });
-                    s.status_note = format!("Spawned fake player '{}' ({} active)", name, s.bots.live.len());
+                    s.status_note = format!("Spawned '{}' ({} active)", name, s.bots.live.len());
                     drop(s);
+                    if let Some(prev) = old {
+                        if let Some(h) = prev.handle {
+                            let _ = h.remove_fake(host);
+                        }
+                        if let Some(b_ent) = prev.body {
+                            let _ = b_ent.discard(host);
+                        }
+                    }
                     if let Some(p) = requester {
                         let _ = p.tell(
                             host,
@@ -513,10 +583,15 @@ impl Hooks for Mod {
                 bots::CarpetBotCmd::Remove { name, kick, requester } => {
                     let removed = self.state().bots.remove_entry(&name);
                     if let Some(b) = removed {
-                        if kick {
-                            let _ = b.handle.disconnect(host, Text::literal("Disconnected by Carpet"));
-                        } else {
-                            let _ = b.handle.remove_fake(host);
+                        if let Some(h) = b.handle {
+                            if kick {
+                                let _ = h.disconnect(host, Text::literal("Disconnected by Carpet"));
+                            } else {
+                                let _ = h.remove_fake(host);
+                            }
+                        }
+                        if let Some(body) = b.body {
+                            let _ = body.discard(host);
                         }
                         let msg = format!("Carpet: '{}' removed.", name);
                         self.state().status_note = msg.clone();
@@ -564,25 +639,55 @@ impl Hooks for Mod {
             return;
         }
 
-        let snapshots: Vec<(String, mod_api::PlayerRef, mod_api::PlayerInput)> = {
+        let snapshots: Vec<(String, Option<mod_api::PlayerRef>, Option<EntityRef>, bool, mod_api::PlayerInput, [f64; 3])> = {
             let s = self.state();
             s.bots
                 .live
                 .iter()
-                .map(|b| (b.name.clone(), b.handle, b.to_input()))
+                .map(|b| (b.name.clone(), b.handle, b.body, b.needs_presence, b.to_input(), b.pos))
                 .collect()
         };
 
         let mut results = Vec::with_capacity(snapshots.len());
-        for (name, handle, input) in snapshots {
-            results.push((name, handle.apply_move(host, input)));
+        for (name, handle, body, needs_presence, input, cur_pos) in snapshots {
+            let mut presence_applied = false;
+            let mut next_pos = cur_pos;
+            let mut mv = None;
+            if let Some(h) = handle {
+                if needs_presence {
+                    let mut presence = FakePlayerPresence::default();
+                    presence.chunk_tickets = true;
+                    presence.natural_spawning = true;
+                    presence.despawn_protection = true;
+                    presence.spawners = true;
+                    presence_applied = h.set_fake_presence(host, presence).is_ok();
+                }
+                mv = h.apply_move(host, input);
+                if let Some(sim) = &mv {
+                    next_pos = sim.position;
+                }
+            } else if input.forward.abs() > 0.01 || input.strafe.abs() > 0.01 {
+                let rad = (input.yaw as f64).to_radians();
+                let speed = if input.sprint { 0.28 } else { 0.21 };
+                let dx = (-rad.sin() * input.forward as f64 + rad.cos() * input.strafe as f64) * speed;
+                let dz = (rad.cos() * input.forward as f64 + rad.sin() * input.strafe as f64) * speed;
+                next_pos[0] += dx;
+                next_pos[2] += dz;
+            }
+            if let Some(ent) = body {
+                let _ = ent.teleport_to(host, next_pos, Some([input.yaw, input.pitch]));
+            }
+            results.push((name, presence_applied, mv, next_pos));
         }
 
         let mut s = self.state();
-        for (name, mv) in results {
-            if let Some(sim) = mv {
-                if let Some(b) = s.bots.find_mut(&name) {
-                    b.pos = sim.position;
+        for (name, presence_applied, mv, next_pos) in results {
+            if let Some(b) = s.bots.find_mut(&name) {
+                if presence_applied {
+                    b.needs_presence = false;
+                }
+                b.pos = next_pos;
+                if let Some(sim) = mv {
                     b.velocity = Some(sim.velocity);
                     b.sprint = sim.sprinting;
                 }
@@ -851,4 +956,33 @@ impl Hooks for Mod {
             let _ = event.draw.lines(&lines);
         }
     }
+}
+
+fn spawn_visible_body(
+    host: &mut dyn ServerHost,
+    level: mod_api::LevelRef,
+    name: &str,
+    pos: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+) -> Option<EntityRef> {
+    // Horizon's `fake_player` is intentionally bodyless ("has no body in the level").
+    // Try `armor_stand` first, falling back to passive/humanoid mobs if `level_spawn_mob` only accepts `Mob`.
+    let candidates = [
+        "minecraft:armor_stand",
+        "minecraft:villager",
+        "minecraft:wandering_trader",
+    ];
+    for kind in candidates {
+        if let Some(ent) = level.spawn_mob(host, kind, pos, SpawnReason::Command) {
+            let _ = ent.set_custom_name(host, Some(Text::literal(name)));
+            let _ = ent.set_custom_name_visible(host, true);
+            let _ = ent.set_invulnerable(host, true);
+            let _ = ent.set_silent(host, true);
+            let _ = ent.set_no_gravity(host, true);
+            let _ = ent.teleport_to(host, pos, Some([yaw, pitch]));
+            return Some(ent);
+        }
+    }
+    None
 }
